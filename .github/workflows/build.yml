@@ -1,4 +1,4 @@
-name: Build ATtiny402 TMP117 to DS18b20 emulate
+name: Build ATtiny402 and 1604 TMP117 to DS18b20 emulate
 
 on:
   push:
