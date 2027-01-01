@@ -1,12 +1,6 @@
 #if !defined(__AVR_ATtiny402__) && !defined(__AVR_ATtiny1604__)
 #error "Unsupported MCU: build with -mmcu=attiny402 or -mmcu=attiny1604"
 #endif
-/* ATtiny1604 のみ Alarm Search 有効、ATtiny402 は容量優先で除外 */
-#if defined(__AVR_ATtiny1604__)
-#define OW_SUPPORT_ALARM_SEARCH 1
-#else
-#define OW_SUPPORT_ALARM_SEARCH 0
-#endif
 
 #ifndef F_CPU
 #define F_CPU 10000000UL
@@ -918,9 +912,7 @@ int main(void) {
         uint8_t selected = 0;
         switch (rom_cmd) {
             case OW_CMD_SEARCH_ROM:   ow_search_rom(0); continue;
-#if OW_SUPPORT_ALARM_SEARCH
             case OW_CMD_ALARM_SEARCH: ow_search_rom(1); continue;
-#endif
             case OW_CMD_READ_ROM:
                 for (uint8_t i = 0; i < 8; i++) {
                     ow_write_byte(rom_id[i]);
