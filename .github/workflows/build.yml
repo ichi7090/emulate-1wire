@@ -20,7 +20,7 @@ jobs:
         run: |
           avr-gcc -mmcu=attiny402 -Os -Wall -Wextra -ffunction-sections -fdata-sections -Wl,--gc-sections main.c -o firmware.elf
           avr-objcopy -O ihex -R .eeprom firmware.elf firmware.hex
-          avr-size -C --mcu=attiny402 firmware.elf
+          avr-size --format=avr --mcu=attiny402 firmware.elf
 
       - name: Upload firmware artifact
         uses: actions/upload-artifact@v4
