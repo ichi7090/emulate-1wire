@@ -15,6 +15,10 @@ on:
 jobs:
   build:
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        mcu: [attiny402, attiny1604]
     steps:
       - uses: actions/checkout@v4
 
@@ -43,12 +47,13 @@ jobs:
 
       - name: Compile and check size
         run: |
-          avr-gcc -mmcu=attiny402 -Os -Wall -Wextra -ffunction-sections -fdata-sections -Wl,--gc-sections src/main.c -o firmware.elf
-          avr-objcopy -O ihex -R .eeprom firmware.elf firmware.hex
-          avr-size --format=avr --mcu=attiny402 firmware.elf
+          MCU="${{ matrix.mcu }}"
+          avr-gcc -mmcu="$MCU" -Os -Wall -Wextra -ffunction-sections -fdata-sections -Wl,--gc-sections src/main.c -o "firmware-${MCU}.elf"
+          avr-objcopy -O ihex -R .eeprom "firmware-${MCU}.elf" "firmware-${MCU}.hex"
+          avr-size --format=avr --mcu="$MCU" "firmware-${MCU}.elf"
 
       - name: Upload firmware artifact
         uses: actions/upload-artifact@v4
         with:
-          name: tmp117-ds18b20-emulate
-          path: firmware.hex
+          name: tmp117-ds18b20-emulate-${{ matrix.mcu }}
+          path: firmware-${{ matrix.mcu }}.hex
