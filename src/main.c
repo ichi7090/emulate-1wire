@@ -744,22 +744,25 @@ static void ow_wait_reset_idle(void) {
     }
 }
 
-static uint8_t ow_send_presence(void) {
+static void ow_send_presence(void) {
     delay_tcb_us(25);    /* tPDH: 15-60us */
     dq_drive_low();
     delay_tcb_us(120);   /* tPDL: 60-240us */
     dq_release();
     delay_tcb_us(3);
-    return 1u;
 }
 
 static uint8_t ow_wait_falling_timeout(void) {
     uint16_t t_idle = TCA0.SINGLE.CNT;
+    uint16_t t_bg   = TCB0.CNT;
     while (VPORTA.IN & DQ_PIN_bm) {
-        bg_service();
         if ((uint16_t)(TCA0.SINGLE.CNT - t_idle) >= MS_TO_TCA(50)) {
             ow_status = OW_TIMEOUT;
             return 0u;
+        }
+        if ((uint16_t)(TCB0.CNT - t_bg) >= US_TO_TCB(500)) {
+            bg_service();
+            t_bg = TCB0.CNT;
         }
     }
     return 1u;
@@ -895,15 +898,12 @@ int main(void) {
 
     for (;;) {
         if (ow_status != OW_RESET) {
-            ow_status = OW_OK;
             ow_wait_reset_idle();
         }
         ow_status = OW_OK;
 
-        if (!ow_send_presence()) {
-            continue;
-        }
-
+        ow_send_presence();
+        
         uint8_t rom_cmd = ow_read_byte();
         if (ow_status != OW_OK) {
             continue;
