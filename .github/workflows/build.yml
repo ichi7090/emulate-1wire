@@ -1,9 +1,16 @@
-name: Build ATtiny402 PoC
+name: Build ATtiny402 TMP117 to DS18b20 emulate
 
 on:
   push:
     branches: [ main ]
+    paths:
+      - 'src/**'
+      - '.github/workflows/build.yml'
   pull_request:
+    paths:
+      - 'src/**'
+      - '.github/workflows/build.yml'
+  workflow_dispatch:
 
 jobs:
   build:
@@ -11,14 +18,32 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Cache AVR toolchain
+        id: cache-avr
+        uses: actions/cache@v4
+        with:
+          path: |
+            /var/cache/apt/archives
+            /var/lib/apt/lists
+          key: avr-toolchain-ubuntu2404-v1-${{ runner.os }}
+          restore-keys: |
+            avr-toolchain-ubuntu2404-v1-
+
       - name: Install AVR toolchain
+        if: steps.cache-avr.outputs.cache-hit != 'true'
         run: |
           sudo apt-get update
-          sudo apt-get install -y gcc-avr avr-libc binutils-avr
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends gcc-avr avr-libc binutils-avr
+
+      - name: Restore AVR toolchain from cache
+        if: steps.cache-avr.outputs.cache-hit == 'true'
+        run: |
+          sudo dpkg --configure -a || true
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends --no-download gcc-avr avr-libc binutils-avr
 
       - name: Compile and check size
         run: |
-          avr-gcc -mmcu=attiny402 -Os -Wall -Wextra -ffunction-sections -fdata-sections -Wl,--gc-sections main.c -o firmware.elf
+          avr-gcc -mmcu=attiny402 -Os -Wall -Wextra -ffunction-sections -fdata-sections -Wl,--gc-sections src/main.c -o firmware.elf
           avr-objcopy -O ihex -R .eeprom firmware.elf firmware.hex
           avr-size --format=avr --mcu=attiny402 firmware.elf
 
