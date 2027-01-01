@@ -1,3 +1,7 @@
+#if !defined(__AVR_ATtiny402__) && !defined(__AVR_ATtiny1604__)
+#error "Unsupported MCU: build with -mmcu=attiny402 or -mmcu=attiny1604"
+#endif
+
 #ifndef F_CPU
 #define F_CPU 10000000UL
 #endif
@@ -208,6 +212,12 @@ static void unused_pins_init(void) {
     /* 未使用ピンの入力バッファを切って貫通電流を防止 (PA0/UPDIは触らない) */
     PORTA.PIN3CTRL = PORT_ISC_INPUT_DISABLE_gc;
     PORTA.PIN7CTRL = PORT_ISC_INPUT_DISABLE_gc;
+#if defined(__AVR_ATtiny1604__)
+    PORTB.PIN0CTRL = PORT_ISC_INPUT_DISABLE_gc;
+    PORTB.PIN1CTRL = PORT_ISC_INPUT_DISABLE_gc;
+    PORTB.PIN2CTRL = PORT_ISC_INPUT_DISABLE_gc;
+    PORTB.PIN3CTRL = PORT_ISC_INPUT_DISABLE_gc;
+#endif
 }
 
 static void clock_init_10mhz(void) {
@@ -233,6 +243,10 @@ static void twi0_reset_bus(void) {
     TWI0.MSTATUS = TWI_BUSERR_bm | TWI_ARBLOST_bm |
                    TWI_WIF_bm | TWI_RIF_bm | TWI_BUSSTATE_IDLE_gc;
     TWI0.MBAUD   = 44; /* 10MHz / 100kHz 目安 (trise≈300ns) */
+#if defined(__AVR_ATtiny1604__)
+    /* 402と同じ PA1(SDA)/PA2(SCL) 配線を使う場合。PB1/PB0 配線なら削除 */
+    PORTMUX.CTRLB |= PORTMUX_TWI0_ALTERNATE_gc;
+#endif
     TWI0.MCTRLA  = TWI_ENABLE_bm;
     twi_state      = TWI_ST_IDLE;
     twi_op         = TWI_OP_NONE;
