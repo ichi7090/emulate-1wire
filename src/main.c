@@ -11,6 +11,11 @@
 #include <avr/sleep.h>
 #include <stdint.h>
 
+/* ----------------------------------------------- */
+/* tiny402   PA1=SDA PA2=SCL                       */
+/* tiny1604  PB1=SDA PB2=SCL                       */
+/* ----------------------------------------------- */
+
 /* ---------------- ピン・定数定義 ---------------- */
 #define DQ_PIN_bm        PIN6_bm
 #define TMP117_ADDR      0x48u
@@ -243,10 +248,6 @@ static void twi0_reset_bus(void) {
     TWI0.MSTATUS = TWI_BUSERR_bm | TWI_ARBLOST_bm |
                    TWI_WIF_bm | TWI_RIF_bm | TWI_BUSSTATE_IDLE_gc;
     TWI0.MBAUD   = 44; /* 10MHz / 100kHz 目安 (trise≈300ns) */
-#if defined(__AVR_ATtiny1604__)
-    /* 402と同じ PA1(SDA)/PA2(SCL) 配線を使う場合。PB1/PB0 配線なら削除 */
-    PORTMUX.CTRLB |= PORTMUX_TWI0_ALTERNATE_gc;
-#endif
     TWI0.MCTRLA  = TWI_ENABLE_bm;
     twi_state      = TWI_ST_IDLE;
     twi_op         = TWI_OP_NONE;
