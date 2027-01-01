@@ -380,8 +380,8 @@ static void eeprom_save_config_now(uint8_t th, uint8_t tl, uint8_t cfg) {
 }
 #endif
 
-static void eeprom_save_config(uint8_t th, uint8_t tl, uint8_t cfg) {
 #if OW_SUPPORT_EEPROM_PERSIST
+static void eeprom_save_config(uint8_t th, uint8_t tl, uint8_t cfg) {
     if (eep_is_busy()) {
         eep_save_pending = 1u;
         eep_pend_th      = th;
@@ -391,12 +391,8 @@ static void eeprom_save_config(uint8_t th, uint8_t tl, uint8_t cfg) {
     }
     eep_save_pending = 0;
     eeprom_save_config_now(th, tl, cfg);
-#else
-    (void)th;
-    (void)tl;
-    (void)cfg;
-#endif
 }
+#endif
 
 /* ---------------- TWI0 (TMP117) 非ブロッキング制御 ---------------- */
 static uint8_t twi_bus_ready(void) {
