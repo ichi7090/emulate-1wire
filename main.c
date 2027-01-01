@@ -448,7 +448,7 @@ static void bg_service(void) {
             scratchpad[0] = pend_t[0];
             scratchpad[1] = pend_t[1];
             scratchpad[8] = crc_acc;
-            update_alarm_from_sp(scratchpad);
+            update_alarm_from_sp();
             crc_pending = 0;
             conv_busy   = 0;
         }
