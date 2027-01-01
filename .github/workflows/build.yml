@@ -1,0 +1,29 @@
+name: Build ATtiny402 PoC
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install AVR toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y gcc-avr avr-libc binutils-avr
+
+      - name: Compile and check size
+        run: |
+          avr-gcc -mmcu=attiny402 -Os -Wall -Wextra -ffunction-sections -fdata-sections -Wl,--gc-sections main.c -o firmware.elf
+          avr-objcopy -O ihex -R .eeprom firmware.elf firmware.hex
+          avr-size -C --mcu=attiny402 firmware.elf
+
+      - name: Upload firmware artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: attiny402-poc
+          path: firmware.hex
