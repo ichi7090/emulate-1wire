@@ -13,7 +13,7 @@
 
 /* ----------------------------------------------- */
 /* tiny402   PA1=SDA PA2=SCL                       */
-/* tiny1604  PB1=SDA PB2=SCL                       */
+/* tiny1604  PB1=SDA PB0=SCL（ALT1: PA1/PA2）      */
 /* ----------------------------------------------- */
 
 /* ---------------- ピン・定数定義 ---------------- */
@@ -24,7 +24,7 @@
 
 /* TMP117 Configuration: MOD=11 (One-Shot) */
 #define TMP117_CFG_1AVG  0x0C00u /* 約15.5ms (9bit DS18B20用) */
-#define TMP117_CFG_8AVG  0x0C20u /* 約125ms  (10-12bit用) */
+#define TMP117_CFG_8AVG  0x0C80u /* 約125ms  (10-12bit用) */
 #define TMP_POLL_MS      15u     /* Data_Ready 確認間隔 (ms) */
 
 /* EEPROM 保存レイアウト */
@@ -218,8 +218,12 @@ static void unused_pins_init(void) {
     PORTA.PIN3CTRL = PORT_ISC_INPUT_DISABLE_gc;
     PORTA.PIN7CTRL = PORT_ISC_INPUT_DISABLE_gc;
 #if defined(__AVR_ATtiny1604__)
-    PORTB.PIN0CTRL = PORT_ISC_INPUT_DISABLE_gc;
-    PORTB.PIN1CTRL = PORT_ISC_INPUT_DISABLE_gc;
+    /* 14ピン機: PA1/PA2/PA4/PA5 と PB2/PB3 が未使用。
+       TWI0 は PB1=SDA, PB0=SCL (デフォルト) なので PB0/PB1 は触らない */
+    PORTA.PIN1CTRL = PORT_ISC_INPUT_DISABLE_gc;
+    PORTA.PIN2CTRL = PORT_ISC_INPUT_DISABLE_gc;
+    PORTA.PIN4CTRL = PORT_ISC_INPUT_DISABLE_gc;
+    PORTA.PIN5CTRL = PORT_ISC_INPUT_DISABLE_gc;
     PORTB.PIN2CTRL = PORT_ISC_INPUT_DISABLE_gc;
     PORTB.PIN3CTRL = PORT_ISC_INPUT_DISABLE_gc;
 #endif
@@ -517,7 +521,7 @@ static void bg_service(void) {
             if ((uint16_t)(TCA0.SINGLE.CNT - tmp_poll_tca) >= MS_TO_TCA(TMP_POLL_MS)) {
                 uint16_t cfg_val = ((scratchpad[4] & 0x60u) == 0x00u)
                                    ? TMP117_CFG_1AVG
-                                   : TMP117_CFG_8AVG;
+                                   : ;
                 twi_start_op(TWI_OP_WR_CFG, cfg_val);
             }
         } else if (tmp_phase == TMP_PH_WAIT_READY) {
