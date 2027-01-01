@@ -521,7 +521,7 @@ static void bg_service(void) {
             if ((uint16_t)(TCA0.SINGLE.CNT - tmp_poll_tca) >= MS_TO_TCA(TMP_POLL_MS)) {
                 uint16_t cfg_val = ((scratchpad[4] & 0x60u) == 0x00u)
                                    ? TMP117_CFG_1AVG
-                                   : ;
+                                   : TMP117_CFG_8AVG;
                 twi_start_op(TWI_OP_WR_CFG, cfg_val);
             }
         } else if (tmp_phase == TMP_PH_WAIT_READY) {
