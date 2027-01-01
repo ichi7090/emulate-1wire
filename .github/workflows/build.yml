@@ -50,5 +50,5 @@ jobs:
       - name: Upload firmware artifact
         uses: actions/upload-artifact@v4
         with:
-          name: attiny402-poc
+          name: tmp117-ds18b20-emulate
           path: firmware.hex
