@@ -28,12 +28,17 @@ jobs:
           sudo apt-get update
           sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends gcc-avr avr-libc binutils-avr
 
+      
       - name: Compile and check size
         run: |
           MCU="${{ matrix.mcu }}"
-          avr-gcc -mmcu="$MCU" -Os -Wall -Wextra -ffunction-sections -fdata-sections -fstack-usage -Wl,--gc-sections src/main.c -o "firmware-${MCU}.elf"
+          avr-gcc -mmcu="$MCU" -Os -mrelax -Wall -Wextra \
+            -ffunction-sections -fdata-sections -fstack-usage \
+            -Wl,--gc-sections -Wl,-Map="firmware-${MCU}.map" \
+            src/main.c -o "firmware-${MCU}.elf"
           avr-objcopy -O ihex -R .eeprom "firmware-${MCU}.elf" "firmware-${MCU}.hex"
           avr-size --format=avr --mcu="$MCU" "firmware-${MCU}.elf"
+          avr-nm --size-sort --radix=dec "firmware-${MCU}.elf" | tail -n 20
           SU_FILE="firmware-${MCU}.su"
           echo "=== Stack usage (${SU_FILE}) ==="
           if [ -f "$SU_FILE" ]; then
