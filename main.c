@@ -1,8 +1,10 @@
 #ifndef F_CPU
-#define F_CPU 20000000UL
+#define F_CPU 10000000UL
 #endif
 
 #include <avr/io.h>
+#include <avr/interrupt.h>
+#include <avr/sleep.h>
 #include <stdint.h>
 
 /* ---------------- ピン・定数定義 ---------------- */
@@ -14,18 +16,22 @@
 /* TMP117 Configuration: MOD=11 (One-Shot) */
 #define TMP117_CFG_1AVG  0x0C00u /* 約15.5ms (9bit DS18B20用) */
 #define TMP117_CFG_8AVG  0x0C20u /* 約125ms  (10-12bit用) */
+#define TMP_POLL_MS      15u     /* Data_Ready 確認間隔 (ms) */
 
 /* EEPROM 保存レイアウト */
 #define EE_MAGIC         0xA5u
 #define EE_DEFAULT_TH    0x4Bu   /* +75°C */
-#define EE_DEFAULT_TL    0xC9u   /* -55°C (0〜-10°C運用で初期誤アラーム防止) */
+#define EE_DEFAULT_TL    0xC9u   /* -55°C */
 #define EE_DEFAULT_CFG   0x7Fu   /* 12-bit */
 
-/* TCB0: F_CPU/2 = 10MHz (10 ticks = 1us, 最大6553us) */
+/* Reset 検出下限 (PWR_DOWN 復帰遅延ぶん余裕を持たせる) */
+#define OW_RESET_MIN_US  350u
+
+/* TCB0: F_CPU/1 = 10MHz (10 ticks = 1us, 最大6553us) */
 #define US_TO_TCB(us)    ((uint16_t)((us) * 10u))
 
-/* TCA0: F_CPU/1024 = 19531.25Hz (約51.2us/tick, 最大約3.35s) */
-#define MS_TO_TCA(ms)    ((uint16_t)(((uint32_t)(ms) * 19531UL) / 1000UL))
+/* TCA0: F_CPU/1024 = 9765.625Hz (約102.4us/tick, 最大約6.71s) */
+#define MS_TO_TCA(ms)    ((uint16_t)(((uint32_t)(ms) * (F_CPU / 1024UL)) / 1000UL))
 
 /* ---------------- 1-Wire 状態 ---------------- */
 typedef enum {
@@ -44,8 +50,12 @@ static uint8_t scratchpad[9] = {
     0x00u
 };
 
-static uint8_t  alarm_flag   = 0;
-static ow_status_t ow_status = OW_OK;
+static uint8_t     alarm_flag = 0;
+static ow_status_t ow_status  = OW_OK;
+
+/* 割り込み共有変数 */
+static volatile uint8_t  dq_irq_seen = 0;
+static volatile uint16_t dq_irq_t0   = 0;
 
 /* 変換・CRC 分割更新状態 */
 static uint8_t  conv_busy        = 0;
@@ -96,15 +106,30 @@ static uint8_t  twi_busy_armed = 0;
 static uint16_t tmp_poll_tca   = 0;
 static uint8_t  tmp_retry      = 0;
 
+/* ---------------- 割り込みハンドラ ---------------- */
+ISR(PORTA_PORT_vect) {
+    if (VPORTA.INTFLAGS & DQ_PIN_bm) {
+        dq_irq_t0       = TCB0.CNT;
+        VPORTA.INTFLAGS = DQ_PIN_bm;
+        PORTA.PIN6CTRL  = PORT_ISC_INTDISABLE_gc; /* 再入防止 */
+        dq_irq_seen     = 1u;
+    }
+}
+
+ISR(TCA0_CMP0_vect) {
+    TCA0.SINGLE.INTFLAGS = TCA_SINGLE_CMP0_bm;
+    TCA0.SINGLE.INTCTRL  = 0;
+}
+
 /* ---------------- 基本ヘルパ ---------------- */
 static inline void dq_release(void) {
-    PORTA.DIRCLR = DQ_PIN_bm;
-    PORTA.OUTCLR = DQ_PIN_bm;
+    VPORTA.DIR &= (uint8_t)~DQ_PIN_bm;
+    VPORTA.OUT &= (uint8_t)~DQ_PIN_bm;
 }
 
 static inline void dq_drive_low(void) {
-    PORTA.OUTCLR = DQ_PIN_bm;
-    PORTA.DIRSET = DQ_PIN_bm;
+    VPORTA.OUT &= (uint8_t)~DQ_PIN_bm;
+    VPORTA.DIR |= DQ_PIN_bm;
 }
 
 static void delay_tcb_us(uint16_t us) {
@@ -164,9 +189,9 @@ static int16_t tmp117_to_ds18b20(int16_t raw, uint8_t cfg) {
         raw = (int16_t)(-55 * 128);
     }
 
-    /* 1/128°C -> 1/16°C (四捨五入) */
-    int16_t ds = (raw >= 0) ? (int16_t)((raw + 4) / 8)
-                            : (int16_t)((raw - 4) / 8);
+    /* 1/128°C -> 1/16°C (四捨五入、除算回避) */
+    int16_t ds = (raw >= 0) ? (int16_t)((raw + 4) >> 3)
+                            : (int16_t)(-(((-raw) + 4) >> 3));
 
     /* 分解能に応じて不要な下位ビットを 0 マスク */
     switch (cfg & 0x60u) {
@@ -179,9 +204,15 @@ static int16_t tmp117_to_ds18b20(int16_t raw, uint8_t cfg) {
 }
 
 /* ---------------- 初期化 ---------------- */
-static void clock_init_max(void) {
+static void unused_pins_init(void) {
+    /* 未使用ピンの入力バッファを切って貫通電流を防止 (PA0/UPDIは触らない) */
+    PORTA.PIN3CTRL = PORT_ISC_INPUT_DISABLE_gc;
+    PORTA.PIN7CTRL = PORT_ISC_INPUT_DISABLE_gc;
+}
+
+static void clock_init_10mhz(void) {
     CCP = CCP_IOREG_gc;
-    CLKCTRL.MCLKCTRLB = 0; /* プリスケーラ解除 (OSCCFG 20MHz fuse 前提) */
+    CLKCTRL.MCLKCTRLB = CLKCTRL_PDIV_2X_gc | CLKCTRL_PEN_bm; /* 20MHz / 2 = 10MHz */
 }
 
 static void timers_init(void) {
@@ -189,9 +220,9 @@ static void timers_init(void) {
     TCB0.CTRLB = 0;
     TCB0.CCMP  = 0xFFFFu;
     TCB0.CNT   = 0;
-    TCB0.CTRLA = TCB_CLKSEL_CLKDIV2_gc | TCB_ENABLE_bm;
+    TCB0.CTRLA = TCB_CLKSEL_CLKDIV1_gc | TCB_ENABLE_bm;
 
-    /* TCA0: フリーラン 19.531kHz */
+    /* TCA0: フリーラン 9.766kHz */
     TCA0.SINGLE.PER   = 0xFFFFu;
     TCA0.SINGLE.CNT   = 0;
     TCA0.SINGLE.CTRLA = TCA_SINGLE_CLKSEL_DIV1024_gc | TCA_SINGLE_ENABLE_bm;
@@ -201,7 +232,7 @@ static void twi0_reset_bus(void) {
     TWI0.MCTRLA  = 0;
     TWI0.MSTATUS = TWI_BUSERR_bm | TWI_ARBLOST_bm |
                    TWI_WIF_bm | TWI_RIF_bm | TWI_BUSSTATE_IDLE_gc;
-    TWI0.MBAUD   = 92; /* 20MHz / 100kHz 目安 (trise≈300ns) */
+    TWI0.MBAUD   = 44; /* 10MHz / 100kHz 目安 (trise≈300ns) */
     TWI0.MCTRLA  = TWI_ENABLE_bm;
     twi_state      = TWI_ST_IDLE;
     twi_op         = TWI_OP_NONE;
@@ -398,7 +429,7 @@ static void twi_service(void) {
                 TWI0.MDATA = twi_tx_buf[twi_tx_idx++];
             } else if (twi_rx_len > 0) {
                 twi_state  = TWI_ST_RX_ADDR;
-                TWI0.MADDR = (uint8_t)((TMP117_ADDR << 1) | 0x01u); /* Repeated START */
+                TWI0.MADDR = (uint8_t)((TMP117_ADDR << 1) | 0x01u);
             } else {
                 TWI0.MCTRLB = TWI_MCMD_STOP_gc;
                 twi_done_ok();
@@ -455,7 +486,7 @@ static void bg_service(void) {
         return;
     }
 
-    /* 2) TWI0 進行中ステップを1つだけ進める */
+    /* 2) TWI0 進行中ステップを1つ進める */
     twi_service();
 
     /* 3) TMP117 要求・ポーリング遷移 */
@@ -468,14 +499,14 @@ static void bg_service(void) {
             tmp_retry        = 0;
             twi_start_op(TWI_OP_WR_CFG, cfg_val);
         } else if (tmp_phase == TMP_PH_RETRY_WR) {
-            if ((uint16_t)(TCA0.SINGLE.CNT - tmp_poll_tca) >= MS_TO_TCA(10)) {
+            if ((uint16_t)(TCA0.SINGLE.CNT - tmp_poll_tca) >= MS_TO_TCA(TMP_POLL_MS)) {
                 uint16_t cfg_val = ((scratchpad[4] & 0x60u) == 0x00u)
                                    ? TMP117_CFG_1AVG
                                    : TMP117_CFG_8AVG;
                 twi_start_op(TWI_OP_WR_CFG, cfg_val);
             }
         } else if (tmp_phase == TMP_PH_WAIT_READY) {
-            if ((uint16_t)(TCA0.SINGLE.CNT - tmp_poll_tca) >= MS_TO_TCA(10)) {
+            if ((uint16_t)(TCA0.SINGLE.CNT - tmp_poll_tca) >= MS_TO_TCA(TMP_POLL_MS)) {
                 twi_start_op(TWI_OP_RD_CFG, 0);
             }
         } else if (tmp_phase == TMP_PH_REQ_TEMP) {
@@ -489,20 +520,129 @@ static void bg_service(void) {
     }
 }
 
+/* ---------------- スリープ制御 ---------------- */
+static uint8_t can_power_down(void) {
+    return (!conv_busy &&
+            !crc_pending &&
+            twi_state == TWI_ST_IDLE &&
+            tmp_phase == TMP_PH_IDLE &&
+            !tmp117_req_start &&
+            !twi_busy_armed &&
+            !eep_is_busy()) ? 1u : 0u;
+}
+
+static uint8_t can_idle_sleep(void) {
+    return (!crc_pending &&
+            twi_state == TWI_ST_IDLE &&
+            !tmp117_req_start &&
+            tmp_phase != TMP_PH_REQ_TEMP) ? 1u : 0u;
+}
+
+static uint16_t calc_idle_ticks(void) {
+    if (eep_is_busy()) {
+        return MS_TO_TCA(2);
+    }
+    if (twi_busy_armed) {
+        uint16_t el  = (uint16_t)(TCA0.SINGLE.CNT - twi_busy_tca);
+        uint16_t lim = MS_TO_TCA(20);
+        return (el < lim) ? (uint16_t)(lim - el + 1u) : 1u;
+    }
+    if (tmp_phase == TMP_PH_WAIT_READY || tmp_phase == TMP_PH_RETRY_WR) {
+        uint16_t el  = (uint16_t)(TCA0.SINGLE.CNT - tmp_poll_tca);
+        uint16_t lim = MS_TO_TCA(TMP_POLL_MS);
+        return (el < lim) ? (uint16_t)(lim - el + 1u) : 1u;
+    }
+    if (conv_busy) {
+        uint16_t el = (uint16_t)(TCA0.SINGLE.CNT - conv_start_tca);
+        return (el < conv_timeout_tca) ? (uint16_t)(conv_timeout_tca - el + 1u) : 1u;
+    }
+    return MS_TO_TCA(TMP_POLL_MS);
+}
+
+static uint8_t sleep_until_dq_or_tick(uint8_t use_pdown, uint16_t idle_ticks) {
+    cli();
+    dq_irq_seen     = 0;
+    VPORTA.INTFLAGS = DQ_PIN_bm;
+    if (!(VPORTA.IN & DQ_PIN_bm)) {
+        dq_irq_t0 = TCB0.CNT;
+        sei();
+        return 1u;
+    }
+
+    PORTA.PIN6CTRL = PORT_ISC_FALLING_gc;
+
+    if (use_pdown) {
+        TCA0.SINGLE.INTCTRL  = 0;
+        TCA0.SINGLE.INTFLAGS = TCA_SINGLE_CMP0_bm;
+        set_sleep_mode(SLEEP_MODE_PWR_DOWN);
+    } else {
+        if (idle_ticks < 2u) {
+            idle_ticks = 2u;
+        }
+        TCA0.SINGLE.CMP0     = (uint16_t)(TCA0.SINGLE.CNT + idle_ticks);
+        TCA0.SINGLE.INTFLAGS = TCA_SINGLE_CMP0_bm;
+        TCA0.SINGLE.INTCTRL  = TCA_SINGLE_CMP0_bm;
+        set_sleep_mode(SLEEP_MODE_IDLE);
+    }
+
+    if ((VPORTA.IN & DQ_PIN_bm) && !(VPORTA.INTFLAGS & DQ_PIN_bm)) {
+        sleep_enable();
+        sei();
+        sleep_cpu();
+        sleep_disable();
+    } else {
+        sei();
+    }
+
+    cli();
+    PORTA.PIN6CTRL       = PORT_ISC_INTDISABLE_gc;
+    TCA0.SINGLE.INTCTRL  = 0;
+    TCA0.SINGLE.INTFLAGS = TCA_SINGLE_CMP0_bm;
+
+    uint8_t hit = dq_irq_seen;
+    if (!hit && ((VPORTA.INTFLAGS & DQ_PIN_bm) || !(VPORTA.IN & DQ_PIN_bm))) {
+        dq_irq_t0 = TCB0.CNT;
+        hit       = 1u;
+    }
+    VPORTA.INTFLAGS = DQ_PIN_bm;
+    sei();
+
+    return hit;
+}
+
+static void wait_dq_fall_with_bg(uint16_t *out_t0) {
+    for (;;) {
+        bg_service();
+        if (!(VPORTA.IN & DQ_PIN_bm)) {
+            *out_t0 = TCB0.CNT;
+            return;
+        }
+        if (!can_idle_sleep()) {
+            continue;
+        }
+        uint8_t  use_pdown = can_power_down();
+        uint16_t ticks     = use_pdown ? 0u : calc_idle_ticks();
+        if (sleep_until_dq_or_tick(use_pdown, ticks)) {
+            *out_t0 = dq_irq_t0;
+            return;
+        }
+    }
+}
+
 /* ---------------- 1-Wire 物理層 ---------------- */
 static uint8_t wait_high_cap(uint16_t start_tcb, uint16_t max_us) {
     uint16_t ticks = US_TO_TCB(max_us);
-    while (!(PORTA.IN & DQ_PIN_bm)) {
+    while (!(VPORTA.IN & DQ_PIN_bm)) {
         if ((uint16_t)(TCB0.CNT - start_tcb) >= ticks) {
-            return 0u; /* 短絡/異常Low */
+            return 0u;
         }
     }
     return 1u;
 }
 
 static uint8_t ow_wait_high_or_reset(uint16_t t_fall) {
-    while (!(PORTA.IN & DQ_PIN_bm)) {
-        if ((uint16_t)(TCB0.CNT - t_fall) >= US_TO_TCB(400)) {
+    while (!(VPORTA.IN & DQ_PIN_bm)) {
+        if ((uint16_t)(TCB0.CNT - t_fall) >= US_TO_TCB(OW_RESET_MIN_US)) {
             if (wait_high_cap(t_fall, 2500u)) {
                 ow_status = OW_RESET;
             } else {
@@ -515,17 +655,14 @@ static uint8_t ow_wait_high_or_reset(uint16_t t_fall) {
 }
 
 static uint8_t ow_wait_reset_idle(void) {
+    uint16_t t0;
     for (;;) {
-        while (PORTA.IN & DQ_PIN_bm) {
-            bg_service();
+        wait_dq_fall_with_bg(&t0);
+        if (VPORTA.IN & DQ_PIN_bm) {
+            continue; /* 短いノイズスパイク除去 */
         }
-        uint16_t t0 = TCB0.CNT;
-        /* ごく短いノイズスパイク除去 */
-        if (PORTA.IN & DQ_PIN_bm) {
-            continue;
-        }
-        while (!(PORTA.IN & DQ_PIN_bm)) {
-            if ((uint16_t)(TCB0.CNT - t0) >= US_TO_TCB(400)) {
+        while (!(VPORTA.IN & DQ_PIN_bm)) {
+            if ((uint16_t)(TCB0.CNT - t0) >= US_TO_TCB(OW_RESET_MIN_US)) {
                 if (wait_high_cap(t0, 2500u)) {
                     return 1u;
                 }
@@ -540,9 +677,8 @@ static uint8_t ow_send_presence(void) {
     dq_drive_low();
     delay_tcb_us(120);   /* tPDL: 60-240us */
     dq_release();
-    delay_tcb_us(3);     /* 立ち上がり待ち */
+    delay_tcb_us(3);
 
-    /* 他ノードの Presence が残っている場合を考慮 */
     if (!wait_high_cap(TCB0.CNT, 200u)) {
         return 0u;
     }
@@ -551,7 +687,7 @@ static uint8_t ow_send_presence(void) {
 
 static uint8_t ow_wait_falling_timeout(void) {
     uint16_t t_idle = TCA0.SINGLE.CNT;
-    while (PORTA.IN & DQ_PIN_bm) {
+    while (VPORTA.IN & DQ_PIN_bm) {
         if ((uint16_t)(TCA0.SINGLE.CNT - t_idle) >= MS_TO_TCA(50)) {
             ow_status = OW_TIMEOUT;
             return 0u;
@@ -567,7 +703,7 @@ static uint8_t ow_read_bit(void) {
     uint16_t t0 = TCB0.CNT;
     while ((uint16_t)(TCB0.CNT - t0) < US_TO_TCB(28)) {
     }
-    uint8_t bit = (PORTA.IN & DQ_PIN_bm) ? 1u : 0u;
+    uint8_t bit = (VPORTA.IN & DQ_PIN_bm) ? 1u : 0u;
     (void)ow_wait_high_or_reset(t0);
     return bit;
 }
@@ -611,11 +747,9 @@ static void ow_write_byte(uint8_t v) {
 }
 
 static void ow_poll_busy_bit(void) {
+    uint16_t t0;
     for (;;) {
-        while (PORTA.IN & DQ_PIN_bm) {
-            bg_service();
-        }
-        uint16_t t0 = TCB0.CNT;
+        wait_dq_fall_with_bg(&t0);
         if (conv_busy || eep_is_busy()) {
             dq_drive_low();
             while ((uint16_t)(TCB0.CNT - t0) < US_TO_TCB(30)) {
@@ -624,7 +758,7 @@ static void ow_poll_busy_bit(void) {
             delay_tcb_us(3);
         }
         if (ow_wait_high_or_reset(t0)) {
-            return; /* Reset 検出で復帰 */
+            return;
         }
     }
 }
@@ -648,7 +782,7 @@ static uint8_t ow_match_rom(void) {
 
 static void ow_search_rom(uint8_t alarm_only) {
     if (alarm_only && !alarm_flag) {
-        return; /* アラーム非該当なら完全沈黙 */
+        return;
     }
     for (uint8_t byte_idx = 0; byte_idx < 8; byte_idx++) {
         uint8_t b = rom_id[byte_idx];
@@ -661,7 +795,7 @@ static void ow_search_rom(uint8_t alarm_only) {
             uint8_t dir = ow_read_bit();
             if (ow_status != OW_OK) return;
             if (dir != bit) {
-                return; /* 他ノード側へ分岐したので Reset まで沈黙 */
+                return;
             }
         }
     }
@@ -678,7 +812,8 @@ static void start_conversion(void) {
 /* ---------------- メイン ---------------- */
 int main(void) {
     dq_release();
-    clock_init_max();
+    unused_pins_init();
+    clock_init_10mhz();
     timers_init();
     twi0_reset_bus();
     init_rom_id();
@@ -698,7 +833,6 @@ int main(void) {
             continue;
         }
 
-        /* ---- ROM コマンドフェーズ ---- */
         uint8_t rom_cmd = ow_read_byte();
         if (ow_status != OW_OK) {
             continue;
@@ -706,17 +840,17 @@ int main(void) {
 
         uint8_t selected = 0;
         switch (rom_cmd) {
-            case 0xF0u: ow_search_rom(0); continue;     /* SEARCH ROM */
-            case 0xECu: ow_search_rom(1); continue;     /* ALARM SEARCH */
-            case 0x33u:                                 /* READ ROM */
+            case 0xF0u: ow_search_rom(0); continue;
+            case 0xECu: ow_search_rom(1); continue;
+            case 0x33u:
                 for (uint8_t i = 0; i < 8; i++) {
                     ow_write_byte(rom_id[i]);
                     if (ow_status != OW_OK) break;
                 }
                 selected = (ow_status == OW_OK) ? 1u : 0u;
                 break;
-            case 0x55u: selected = ow_match_rom(); break; /* MATCH ROM */
-            case 0xCCu: selected = 1u; break;             /* SKIP ROM */
+            case 0x55u: selected = ow_match_rom(); break;
+            case 0xCCu: selected = 1u; break;
             default:    continue;
         }
 
@@ -724,19 +858,18 @@ int main(void) {
             continue;
         }
 
-        /* ---- ファンクションコマンドフェーズ ---- */
         uint8_t fn_cmd = ow_read_byte();
         if (ow_status != OW_OK) {
             continue;
         }
 
         switch (fn_cmd) {
-            case 0x44u: /* CONVERT T */
+            case 0x44u:
                 start_conversion();
                 ow_poll_busy_bit();
                 break;
 
-            case 0xBEu: { /* READ SCRATCHPAD */
+            case 0xBEu: {
                 uint8_t snap[9];
                 for (uint8_t i = 0; i < 9; i++) {
                     snap[i] = scratchpad[i];
@@ -748,7 +881,7 @@ int main(void) {
                 break;
             }
 
-            case 0x4Eu: { /* WRITE SCRATCHPAD */
+            case 0x4Eu: {
                 uint8_t th  = ow_read_byte();
                 if (ow_status != OW_OK) break;
                 uint8_t tl  = ow_read_byte();
@@ -768,17 +901,17 @@ int main(void) {
                 break;
             }
 
-            case 0x48u: /* COPY SCRATCHPAD -> EEPROM */
+            case 0x48u:
                 eeprom_save_config(scratchpad[2], scratchpad[3], scratchpad[4]);
                 ow_poll_busy_bit();
                 break;
 
-            case 0xB8u: /* RECALL E2 -> Scratchpad */
+            case 0xB8u:
                 eeprom_load_config();
                 ow_poll_busy_bit();
                 break;
 
-            case 0xB4u: /* READ POWER SUPPLY (3線式外部給電 = 1) */
+            case 0xB4u:
                 break;
 
             default:
