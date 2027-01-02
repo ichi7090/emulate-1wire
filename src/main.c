@@ -18,10 +18,10 @@
 
 /* ターゲット別機能割り切り */
 #if defined(__AVR_ATtiny402__)
-#define OW_SUPPORT_ALARM_SEARCH  0
+#define OW_SUPPORT_ALARM_SEARCH   0
 #define OW_SUPPORT_EEPROM_PERSIST 0
 #else
-#define OW_SUPPORT_ALARM_SEARCH  1
+#define OW_SUPPORT_ALARM_SEARCH   1
 #define OW_SUPPORT_EEPROM_PERSIST 1
 #endif
 
@@ -221,11 +221,12 @@ static void update_alarm_from_sp(void) {
 }
 
 static uint16_t conv_timeout_for_cfg(uint8_t cfg) {
+    /* ホスト750ms待ち前提: 打ち切りレース回避のため安全弁に余裕を持たせる */
     switch (cfg & 0x60u) {
-        case 0x00u: return MS_TO_TCA(94);   /*  9-bit */
-        case 0x20u: return MS_TO_TCA(188);  /* 10-bit */
-        case 0x40u: return MS_TO_TCA(375);  /* 11-bit */
-        default:    return MS_TO_TCA(750);  /* 12-bit */
+        case 0x00u: return MS_TO_TCA(250);   /*  9-bit */
+        case 0x20u: return MS_TO_TCA(400);   /* 10-bit */
+        case 0x40u: return MS_TO_TCA(650);   /* 11-bit */
+        default:    return MS_TO_TCA(1000);  /* 12-bit */
     }
 }
 
@@ -340,21 +341,22 @@ static void eeprom_load_config(void) {
     uint8_t cfg   = ee[3];
     uint8_t sum   = ee[4];
 
-    if (magic == EE_MAGIC && (uint8_t)(magic ^ th ^ tl ^ cfg) == sum) {
-        scratchpad[2] = th;
-        scratchpad[3] = tl;
-        scratchpad[4] = normalize_cfg(cfg);
-    } else {
-        scratchpad[2] = EE_DEFAULT_TH;
-        scratchpad[3] = EE_DEFAULT_TL;
-        scratchpad[4] = EE_DEFAULT_CFG;
-    }
+    uint8_t new_th  = (magic == EE_MAGIC && (uint8_t)(magic ^ th ^ tl ^ cfg) == sum) ? th : EE_DEFAULT_TH;
+    uint8_t new_tl  = (magic == EE_MAGIC && (uint8_t)(magic ^ th ^ tl ^ cfg) == sum) ? tl : EE_DEFAULT_TL;
+    uint8_t new_cfg = (magic == EE_MAGIC && (uint8_t)(magic ^ th ^ tl ^ cfg) == sum) ? normalize_cfg(cfg) : EE_DEFAULT_CFG;
+
+    uint8_t sreg = SREG;
+    cli();
+    scratchpad[2] = new_th;
+    scratchpad[3] = new_tl;
+    scratchpad[4] = new_cfg;
     update_alarm_from_sp();
     scratchpad[8] = crc8_maxim(scratchpad, 8);
     if (crc_pending) {
         crc_idx = 0;
         crc_acc = 0;
     }
+    SREG = sreg;
 #endif
 }
 
@@ -378,9 +380,7 @@ static void eeprom_save_config_now(uint8_t th, uint8_t tl, uint8_t cfg) {
     NVMCTRL.CTRLA = NVMCTRL_CMD_PAGEERASEWRITE_gc;
     SREG = sreg;
 }
-#endif
 
-#if OW_SUPPORT_EEPROM_PERSIST
 static void eeprom_save_config(uint8_t th, uint8_t tl, uint8_t cfg) {
     if (eep_is_busy()) {
         eep_save_pending = 1u;
@@ -435,8 +435,11 @@ static void twi_start_op(twi_op_t op, uint16_t cfg_val) {
     TWI0.MADDR   = (uint8_t)(TMP117_ADDR << 1);
 }
 
-static void twi_fail(void) {
+static void twi_fail_with_stop(void) {
     twi_op_t failed_op = twi_op;
+    if (TWI0.MCTRLA & TWI_ENABLE_bm) {
+        TWI0.MCTRLB = TWI_MCMD_STOP_gc;
+    }
     twi0_reset_bus();
 
     if (failed_op == TWI_OP_WR_CFG) {
@@ -508,9 +511,13 @@ static void twi_service(void) {
 
     switch (twi_state) {
         case TWI_ST_TX:
-            if (st & (TWI_WIF_bm | TWI_BUSERR_bm | TWI_ARBLOST_bm)) {
-                if (st & (TWI_BUSERR_bm | TWI_ARBLOST_bm | TWI_RXACK_bm)) {
-                    twi_fail();
+            if (st & (TWI_BUSERR_bm | TWI_ARBLOST_bm)) {
+                twi_fail_with_stop();
+                return;
+            }
+            if (st & TWI_WIF_bm) {
+                if (st & TWI_RXACK_bm) {
+                    twi_fail_with_stop();
                     return;
                 }
                 twi_step_tca = TCA0.SINGLE.CNT;
@@ -529,11 +536,11 @@ static void twi_service(void) {
             break;
 
         case TWI_ST_RX_ADDR:
-            if (st & (TWI_RIF_bm | TWI_WIF_bm | TWI_BUSERR_bm | TWI_ARBLOST_bm)) {
-                if ((st & (TWI_BUSERR_bm | TWI_ARBLOST_bm | TWI_WIF_bm)) || !(st & TWI_RIF_bm)) {
-                    twi_fail();
-                    return;
-                }
+            if (st & (TWI_BUSERR_bm | TWI_ARBLOST_bm | TWI_WIF_bm)) {
+                twi_fail_with_stop();
+                return;
+            }
+            if (st & TWI_RIF_bm) {
                 twi_rx_buf[0] = TWI0.MDATA;
                 TWI0.MCTRLB   = TWI_ACKACT_ACK_gc | TWI_MCMD_RECVTRANS_gc;
                 twi_step_tca  = TCA0.SINGLE.CNT;
@@ -543,11 +550,11 @@ static void twi_service(void) {
             break;
 
         case TWI_ST_RX_LSB:
-            if (st & (TWI_RIF_bm | TWI_BUSERR_bm | TWI_ARBLOST_bm)) {
-                if (st & (TWI_BUSERR_bm | TWI_ARBLOST_bm)) {
-                    twi_fail();
-                    return;
-                }
+            if (st & (TWI_BUSERR_bm | TWI_ARBLOST_bm)) {
+                twi_fail_with_stop();
+                return;
+            }
+            if (st & TWI_RIF_bm) {
                 twi_rx_buf[1] = TWI0.MDATA;
                 TWI0.MCTRLB   = TWI_ACKACT_NACK_gc | TWI_MCMD_STOP_gc;
                 twi_done_ok();
@@ -561,7 +568,7 @@ static void twi_service(void) {
     }
 
     if (!progressed && (uint16_t)(TCA0.SINGLE.CNT - twi_step_tca) >= MS_TO_TCA(20)) {
-        twi_fail();
+        twi_fail_with_stop();
     }
 }
 
@@ -574,18 +581,21 @@ static void bg_service(void) {
     }
 #endif
 
-    /* 1) CRC-8 は 1バイト/回 で分割計算（Read Slot 15us 応答を確保） */
+    /* 1) CRC-8 は 1バイト/回 で分割計算（Read Slot 応答を確保） */
     if (crc_pending) {
         uint8_t b = (crc_idx < 2u) ? pend_t[crc_idx] : scratchpad[crc_idx];
         crc_acc = crc8_update(crc_acc, b);
         crc_idx++;
         if (crc_idx >= 8u) {
+            uint8_t sreg = SREG;
+            cli();
             scratchpad[0] = pend_t[0];
             scratchpad[1] = pend_t[1];
             scratchpad[8] = crc_acc;
             update_alarm_from_sp();
             crc_pending = 0;
             conv_busy   = 0;
+            SREG = sreg;
         }
         return;
     }
@@ -619,7 +629,7 @@ static void bg_service(void) {
         tmp117_req_start = 0;
         tmp_phase        = TMP_PH_IDLE;
         if (twi_state != TWI_ST_IDLE) {
-            twi0_reset_bus();
+            twi_fail_with_stop();
         }
     }
 }
@@ -785,22 +795,18 @@ static void ow_send_presence(void) {
 }
 
 static uint8_t ow_wait_falling_timeout(void) {
+    /* タイムクリティカル区間: bg_service() を呼ばずエッジ取りこぼしを防ぐ */
     uint16_t t_idle = TCA0.SINGLE.CNT;
-    uint16_t t_bg   = TCB0.CNT;
     while (VPORTA.IN & DQ_PIN_bm) {
         if ((uint16_t)(TCA0.SINGLE.CNT - t_idle) >= MS_TO_TCA(50)) {
             ow_status = OW_TIMEOUT;
             return 0u;
         }
-        if ((uint16_t)(TCB0.CNT - t_bg) >= US_TO_TCB(500)) {
-            bg_service();
-            t_bg = TCB0.CNT;
-        }
     }
     return 1u;
 }
 
-/* マスター発の write スロットをサンプル（既存互換のため命名維持） */
+/* マスター発の write スロットをサンプル */
 static uint8_t ow_read_bit(void) {
     if (!ow_wait_falling_timeout()) {
         return 0u;
@@ -827,7 +833,7 @@ static uint8_t ow_read_byte(void) {
     return v;
 }
 
-/* 読み出しスロットでスレーブ応答をドライブ（既存互換のため命名維持） */
+/* 読み出しスロットでスレーブ応答をドライブ */
 static void ow_write_bit(uint8_t bit) {
     if (!ow_wait_falling_timeout()) {
         return;
@@ -857,6 +863,9 @@ static void ow_poll_busy_bit(void) {
     uint16_t t0;
     for (;;) {
         wait_dq_fall_with_bg(&t0);
+        if (VPORTA.IN & DQ_PIN_bm) {
+            continue;
+        }
         if (conv_busy || eep_has_pending_work()) {
             dq_drive_low();
             uint16_t t_drv = TCB0.CNT;
@@ -916,12 +925,15 @@ static void ow_search_rom(uint8_t alarm_only) {
 }
 
 static void start_conversion(void) {
-    /* 進行中の CRC 計算は破棄（scratchpad[0..1] は旧値を維持） */
+    /* 進行中の CRC 計算は破棄（scratchpad[0..1,8] は旧整合値を維持） */
+    uint8_t sreg = SREG;
+    cli();
     crc_pending      = 0;
     conv_busy        = 1u;
     conv_start_tca   = TCA0.SINGLE.CNT;
     conv_timeout_tca = conv_timeout_for_cfg(scratchpad[4]);
     tmp117_req_start = 1u;
+    SREG = sreg;
 }
 
 /* ---------------- メイン ---------------- */
@@ -982,9 +994,12 @@ int main(void) {
 
             case OW_CMD_READ_SCRATCHPAD: {
                 uint8_t snap[9];
+                uint8_t sreg = SREG;
+                cli();
                 for (uint8_t i = 0; i < 9; i++) {
                     snap[i] = scratchpad[i];
                 }
+                SREG = sreg;
                 for (uint8_t i = 0; i < 9; i++) {
                     ow_write_byte(snap[i]);
                     if (ow_status != OW_OK) break;
@@ -1000,6 +1015,8 @@ int main(void) {
                 uint8_t cfg = ow_read_byte();
                 if (ow_status != OW_OK) break;
 
+                uint8_t sreg = SREG;
+                cli();
                 scratchpad[2] = th;
                 scratchpad[3] = tl;
                 scratchpad[4] = normalize_cfg(cfg);
@@ -1009,6 +1026,7 @@ int main(void) {
                     crc_idx = 0;
                     crc_acc = 0;
                 }
+                SREG = sreg;
                 break;
             }
 
@@ -1025,6 +1043,7 @@ int main(void) {
 #endif
 
             case OW_CMD_READ_POWER_SUP:
+                /* 外部電源前提: バスを Low 駆動せずリリース維持（寄生電源ではない応答） */
                 break;
 
             default:
